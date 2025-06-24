@@ -1,0 +1,624 @@
+import unittest
+from pathlib import Path
+import json
+from typing import Optional
+from collections import defaultdict
+
+PENALTY = 0.07
+LIMIT_UP_THRESHOLD = 0.095
+FEE_RATE = 0.00021
+TAX_RATE = 0.0015
+TOTAL_CAPITAL = 1_000_000_000  # TWD
+
+#@seashell:  map (1997-01-03,1997-01-02)   前key 後 value
+def prev_trade_date_map(all_dates: list[str]) -> dict[str, Optional[str]]:
+    date_to_prev: dict[str, Optional[str]] = {}
+    date_to_prev[all_dates[0]] = None
+    for i in range(1, len(all_dates)):
+        date_to_prev[all_dates[i]] = all_dates[i - 1]
+    return date_to_prev
+
+
+def next_trade_date_map(all_dates: list[str]) -> dict[str, Optional[str]]:
+    date_to_next: dict[str, Optional[str]] = {}
+    for i in range(len(all_dates) - 1):
+        date_to_next[all_dates[i]] = all_dates[i + 1]
+    date_to_next[all_dates[-1]] = None
+    return date_to_next
+#@Seashell production時會傳入真實資料 現在是用mock的 
+# short_plan  "1997-01-02": {"1111": 1, "2222": 2, "3333": 3},
+# kline_data 9999股票代號當key 對到第二層字典。 第二層字典是日期當key，對到(一個list，暫時看不出這list幹嘛用的)包著第三個字典，這個字典是 開盤:190 , 收盤180。 
+def backtest_strategy(short_plan, kline_data, all_dates: list[str]):
+    daily_summary = []
+    cumulative_return = 0
+
+    holded_position = defaultdict(dict)
+    prev_date_map = prev_trade_date_map(all_dates)
+    next_date_map = next_trade_date_map(all_dates)
+
+    response_track_dict = {}
+
+    for today in all_dates:
+        response_track_dict[today] = {
+            "force_holded_exposure": {},
+            "intended_exposure": {},
+        }
+        today_return = 0
+        prev_trade_date = prev_date_map.get(today, None)
+        next_trade_date = next_date_map.get(today, None)
+
+        # region 處理強制留倉的部位
+        total_capital_gain_for_forced_hold = 0
+        total_margin_sell_cost_for_forced_hold = 0
+        for stock_id, forced_holded_unit in holded_position[today].items():
+            # calculate pnl for holded positions
+            capital_gain_for_forced_hold = 0
+            margin_sell_cost_for_forced_hold = 0
+            prev_minute_bars = kline_data[stock_id].get(prev_trade_date, [])
+            if len(prev_minute_bars) == 0:
+                continue
+            today_minute_bars = kline_data[stock_id].get(today, [])
+            if len(today_minute_bars) == 0:
+                continue
+            prev_open = prev_minute_bars[0]["open"]
+            prev_close = prev_minute_bars[-1]["close"]
+            today_open = today_minute_bars[0]["open"]
+            today_close = today_minute_bars[-1]["close"]
+            if prev_open <= 0 or today_open <= 0:
+                continue
+
+            # 理論上最低價沒有漲停就可以回補，但這邊從嚴認定，只檢查 open or close
+            if today_open / prev_close - 1 <= LIMIT_UP_THRESHOLD:
+                print(f"{today}: 開盤沒有漲停，留倉可開盤回補")
+                capital_gain_for_forced_hold = (
+                    (prev_close - today_open) * forced_holded_unit * 1000
+                )
+
+            else:
+                print(f"{today}: 開盤漲停，留倉無法回補，利用今日與昨日收盤價計算資本利得")
+                capital_gain_for_forced_hold = (
+                    (prev_close - today_close) * forced_holded_unit * 1000
+                )
+                print(today, today_close, prev_close, today_close/ prev_close - 1)
+                if today_close / prev_close - 1 > LIMIT_UP_THRESHOLD:
+                    print(f"{today}: 收盤也漲停，今天完全沒機會回補, 明天繼續留倉且券差費用再次發生")
+                    if stock_id not in holded_position[next_trade_date]:
+                        holded_position[next_trade_date][stock_id] = 0
+                    holded_position[next_trade_date][stock_id] += forced_holded_unit
+                    margin_sell_cost_for_forced_hold = round(
+                        today_close * PENALTY * forced_holded_unit * 1000
+                    )
+
+            response_track_dict[today]["force_holded_exposure"][stock_id] = {
+                "forced_holded_units": forced_holded_unit,
+                "capital_gain": capital_gain_for_forced_hold,
+                "margin_sell_cost": margin_sell_cost_for_forced_hold,
+            }
+            total_capital_gain_for_forced_hold += capital_gain_for_forced_hold
+            total_margin_sell_cost_for_forced_hold += margin_sell_cost_for_forced_hold
+
+        # endregion
+
+        # region 主動開倉
+        today_plan = defaultdict(int)
+        if today in short_plan:
+            for stock, units in short_plan[today].items():
+                today_plan[stock] += units
+
+        if not today_plan:  
+            continue
+        
+        intended_capital_gain = 0
+        transaction_fee = 0
+        transaction_tax = 0
+        margin_sell_cost = 0
+        total_intended_capital_gain = 0
+        total_transaction_fee = 0
+        total_transaction_tax = 0
+        total_margin_sell_cost = 0
+        for stock, units in today_plan.items():
+            intended_units = units
+            realized_units = units
+            forced_hold = False
+
+            if stock not in kline_data or today not in kline_data[stock]:
+                continue
+
+            minute_bars = kline_data[stock][today]
+            if len(minute_bars) == 0:
+                continue
+
+            today_open = minute_bars[0]["open"]
+            today_close = minute_bars[-1]["close"]
+
+            if today_open <= 0:
+                continue
+
+            prev_date = prev_trade_date_map(all_dates).get(today, None)
+            if prev_date is None or prev_date not in kline_data[stock]:
+                continue
+            prev_minute_bars = kline_data[stock][prev_date]
+            if len(prev_minute_bars) == 0:
+                continue
+            prev_close = prev_minute_bars[-1]["close"]
+
+            # need more delicated logic to determine the limit up and limit down
+            if prev_close > 0 and today_open / prev_close - 1 <= -LIMIT_UP_THRESHOLD:
+                print(f"{today}: 開盤跌停沒辦法放空")
+                realized_units = 0
+                intended_capital_gain = 0
+                transaction_fee = 0
+                transaction_tax = 0
+                forced_hold = False
+                forced_holded_unit = 0
+                margin_sell_cost = 0
+                pnl = 0
+            else:
+                print(f"{today}: 開盤沒有跌停，可以放空")
+                realized_units = intended_units
+                intended_capital_gain = (
+                    (today_open - today_close) * realized_units * 1000
+                )
+                transaction_fee = round(today_open * FEE_RATE * realized_units * 1000)
+                transaction_tax = round(today_open * TAX_RATE * realized_units * 1000)
+                margin_sell_cost = 0
+
+                if today_close / prev_close -1 >= LIMIT_UP_THRESHOLD:
+                    print(f"{today}: 收盤漲停，無法回補，註記留倉至明日、券差費用發生、當天證交稅加倍、回補手續費不發生")
+                    # 註記明日留倉
+                    forced_hold = True
+                    if stock not in holded_position[next_trade_date]:
+                        holded_position[next_trade_date][stock] = 0
+                    holded_position[next_trade_date][stock] += realized_units
+                    # 無法回補，券差費用發生
+                    margin_sell_cost = round(today_close * PENALTY * realized_units * 1000)
+                    # 無法回補，回補手續費不發生
+                    # 無法回補，當天證交稅加倍
+                    transaction_tax += round(today_open * TAX_RATE * realized_units * 1000)
+                else:
+                    print(f"{today}: 收盤沒有漲停，可以回補，當天證交稅採當沖稅率、回補手續費正常發生")
+                    transaction_fee += round(today_close * FEE_RATE * realized_units * 1000)
+
+            # 記錄 realized 計劃與是否留倉
+            response_track_dict[today]["intended_exposure"][stock] = {
+                "intended_units": intended_units,
+                "realized_units": realized_units,
+                "intended_capital_gain": intended_capital_gain,
+                "transaction_fee": transaction_fee,
+                "transaction_tax": transaction_tax,
+                "forced_hold": forced_hold,
+                "forced_holded_units": holded_position[next_trade_date].get(stock, 0),
+                "margin_sell_cost": margin_sell_cost,
+            }
+        # endregion
+
+            # print(intended_capital_gain, total_intended_capital_gain)
+            total_intended_capital_gain += intended_capital_gain
+            total_transaction_fee += transaction_fee
+            total_transaction_tax += transaction_tax
+            total_margin_sell_cost += margin_sell_cost
+        # region 日結算
+        pnl = (
+            total_intended_capital_gain
+            - total_transaction_fee
+            - total_transaction_tax
+            + total_capital_gain_for_forced_hold
+            - total_margin_sell_cost_for_forced_hold
+        )
+        # print(pnl)
+        today_return += pnl / TOTAL_CAPITAL
+        # cumulative_return = (1 + cumulative_return) * (1 + today_return) - 1
+        cumulative_return += today_return
+        daily_summary.append(
+            {
+                "date": today,
+                "day_return": today_return,
+                "cumulative_return": cumulative_return,
+            }
+        )
+        # print(daily_summary)
+        # endregion
+
+    # write response tract dict
+    f = open("response_track.json", "w")
+    json.dump(response_track_dict, f, indent=4)
+    f.close()
+
+    return daily_summary, response_track_dict
+
+
+PROJECT_ROOT = Path(__file__).parent
+
+
+
+class TestBackTest(unittest.TestCase):
+    def test_backtest(self):
+
+        mock_kline_data = {
+            "9999": {
+                "1996-12-31": [{"open": 100, "close": 103, "high": 105, "low": 99, "volume": 4000}],
+                # 第一天開盤可空, 並且小賺一把
+                "1997-01-01": [{"open": 110, "close": 105, "high": 112, "low": 102, "volume": 8000}],
+                # 第二天開盤可空, 並且小賠一把
+                "1997-01-02": [{"open": 103, "close": 108, "high": 110, "low": 103, "volume": 6000}],
+                # 第三天開盤跌停 無法放空
+                "1997-01-03": [{"open": 97, "close": 98, "high": 98, "low": 97, "volume": 2000}],
+                # 第四天開盤可空, 但漲停鎖死
+                "1997-01-04": [{"open": 97, "close": 108, "high": 108, "low": 97, "volume": 10000}],
+                # 第五天開盤沒鎖死，可以回補
+                "1997-01-05": [{"open": 113, "close": 110, "high": 114, "low": 108, "volume": 5000}],
+                # 第六天開盤可空, 但漲停鎖死
+                "1997-01-06": [{"open": 110, "close": 121, "high": 121, "low": 121, "volume": 4000}],
+                # 第七天開盤鎖死，無法回補，但收盤解鎖，可以回補
+                "1997-01-07": [{"open": 133, "close": 125, "high": 133, "low": 123, "volume": 12000}],
+                # 第八天開盤可空, 但漲停鎖死
+                "1997-01-08": [{"open": 125, "close": 138, "high": 135, "low": 125, "volume": 3000}],
+                # 第九天開盤鎖死，收盤未解鎖，強迫連續留倉
+                "1997-01-09": [{"open": 152, "close": 152, "high": 152, "low": 152, "volume": 4000}],
+                # 第十天開沒鎖死，可以回補
+                "1997-01-10": [{"open": 150, "close": 145, "high": 155, "low": 140, "volume": 6000}],
+            },
+            "9998": {
+                "1996-12-31": [{"open": 199, "close": 200, "high": 205, "low": 198, "volume": 3000}],
+                # 第一天開盤可空，但小賠一把
+                "1997-01-01": [{"open": 200, "close": 202, "high": 203, "low": 199, "volume": 5000}],
+                # 第二天開盤可空, 但漲停鎖死
+                "1997-01-02": [{"open": 200, "close": 223, "high": 223, "low": 200, "volume": 19000}],
+                # 第三天開盤漲停鎖死, 無法回補
+                "1997-01-03": [{"open": 246, "close": 246, "high": 246, "low": 246, "volume": 15000}],
+                # 第四天開盤漲停鎖死, 無法回補
+                "1997-01-04": [{"open": 270, "close": 270, "high": 270, "low": 270, "volume": 4000}],
+                # 第五天開盤鎖死，無法回補，但收盤解鎖，可以回補
+                "1997-01-05": [{"open": 297, "close": 260, "high": 297, "low": 259, "volume": 28000}],
+                # 第六天開盤跌停，無法放空
+                "1997-01-06": [{"open": 234, "close": 235, "high": 238, "low": 234, "volume": 10000}],
+                # 第七天開盤可空, 小賺一把
+                "1997-01-07": [{"open": 240, "close": 235, "high": 241, "low": 233, "volume": 8000}],
+                # 第八天開盤可空, 且收盤跌停, 但沒想要空
+                "1997-01-08": [{"open": 230, "close": 211, "high": 231, "low": 211, "volume": 6000}],
+                # 第九天開盤可空, 且收盤跌停, 但沒想要空
+
+
+                
+            }
+        }
+
+        mock_short_plan = {
+            "1997-01-01": {"9999": 1}, 
+            "1997-01-02": {"9999": 1},
+            "1997-01-03": {"9999": 1},
+            "1997-01-04": {"9999": 1},
+            # 1997-01-05 測試被迫留倉情形, 不主動放空
+            "1997-01-06": {"9999": 1},
+            # 1997-01-07 測試被迫留倉情形, 不主動放空
+            "1997-01-08": {"9999": 1},
+            # 1997-01-09 測試被迫留倉情形, 不主動放空
+            # 1997-01-10 測試被迫留倉情形, 不主動放空
+        }
+
+        mock_all_dates = list(mock_kline_data["9999"].keys())
+        daily_summary, response_track_dict = backtest_strategy(
+            short_plan=mock_short_plan,
+            kline_data=mock_kline_data,
+            all_dates=mock_all_dates,
+        )
+
+        # Check 1997-01-01: 第一天開盤可空, 並且小賺一把
+        exp_0101 = response_track_dict["1997-01-01"]["intended_exposure"]["9999"]
+        self.assertEqual(exp_0101["intended_units"], 1)
+        self.assertEqual(exp_0101["realized_units"], 1)
+        self.assertAlmostEqual(exp_0101["intended_capital_gain"], 5000)
+        self.assertFalse(exp_0101["forced_hold"])
+        self.assertEqual(exp_0101["margin_sell_cost"], 0)
+        open_price = mock_kline_data["9999"]["1997-01-01"][0]["open"]
+        close_price = mock_kline_data["9999"]["1997-01-01"][-1]["close"]
+        open_transaction_fee = round(1 * 1000 * open_price * FEE_RATE)
+        close_transaction_fee = round(1 * 1000 * close_price * FEE_RATE)
+        self.assertEqual(exp_0101["transaction_fee"], open_transaction_fee + close_transaction_fee)
+
+
+        # Check 1997-01-02: 第二天開盤可空, 並且小賠一把
+        exp_0102 = response_track_dict["1997-01-02"]["intended_exposure"]["9999"]
+        self.assertEqual(exp_0102["realized_units"], 1)
+        self.assertAlmostEqual(exp_0102["intended_capital_gain"], -5000)
+        self.assertFalse(exp_0102["forced_hold"])
+        open_price = mock_kline_data["9999"]["1997-01-02"][0]["open"]
+        close_price = mock_kline_data["9999"]["1997-01-02"][-1]["close"]
+        open_transaction_fee = round(1 * 1000 * open_price * FEE_RATE)
+        close_transaction_fee = round(1 * 1000 * close_price * FEE_RATE)
+        self.assertEqual(exp_0102["transaction_fee"], 
+                         open_transaction_fee + close_transaction_fee)
+
+        # Check 1997-01-03 (跌停無法放空)
+        exp_0103 = response_track_dict["1997-01-03"]["intended_exposure"]["9999"]
+        self.assertEqual(exp_0103["realized_units"], 0)
+        self.assertEqual(exp_0103["intended_capital_gain"], 0)
+        self.assertEqual(exp_0103["transaction_fee"], 0)
+        self.assertEqual(exp_0103["forced_holded_units"], 0)
+
+        # Check 1997-01-04 (漲停，強迫留倉)
+        exp_0104 = response_track_dict["1997-01-04"]["intended_exposure"]["9999"]
+        self.assertEqual(exp_0104["realized_units"], 1)
+        self.assertEqual(exp_0104["forced_hold"], True)
+        self.assertEqual(exp_0104["forced_holded_units"], 1)
+        self.assertAlmostEqual(exp_0104["intended_capital_gain"], -11000)
+        close_price = mock_kline_data["9999"]["1997-01-04"][-1]["close"]
+        margin_sell_penalty = round(close_price * 1 * 1000 * PENALTY)
+        self.assertEqual(exp_0104["margin_sell_cost"], margin_sell_penalty)
+
+        # Check 1997-01-05 回補
+        forced_0105 = response_track_dict["1997-01-05"]["force_holded_exposure"]["9999"]
+        self.assertEqual(forced_0105["forced_holded_units"], 1)
+        self.assertEqual(forced_0105["capital_gain"], -5000)
+        self.assertEqual(forced_0105["margin_sell_cost"], 0)
+
+        # Check 1997-01-06 漲停再被迫留倉
+        exp_0106 = response_track_dict["1997-01-06"]["intended_exposure"]["9999"]
+        self.assertTrue(exp_0106["forced_hold"])
+        self.assertEqual(exp_0106["forced_holded_units"], 1)
+        self.assertEqual(exp_0106["realized_units"], 1)
+        self.assertAlmostEqual(exp_0106["intended_capital_gain"], -11000)
+
+        # Check 1997-01-07 回補
+        forced_0107 = response_track_dict["1997-01-07"]["force_holded_exposure"]["9999"]
+        self.assertEqual(forced_0107["forced_holded_units"], 1)
+        self.assertEqual(forced_0107["capital_gain"], -4000)
+
+        # Check 1997-01-08 被迫留倉 again
+        exp_0108 = response_track_dict["1997-01-08"]["intended_exposure"]["9999"]
+        self.assertEqual(exp_0108["realized_units"], 1)
+        self.assertEqual(exp_0108["forced_holded_units"], 1)
+        self.assertEqual(exp_0108["forced_hold"], True)
+        self.assertAlmostEqual(exp_0108["intended_capital_gain"], -13000)
+
+        # Check 1997-01-09 強迫連續留倉
+        forced_0109 = response_track_dict["1997-01-09"]["force_holded_exposure"]["9999"]
+        self.assertEqual(forced_0109["forced_holded_units"], 1)
+        self.assertEqual(forced_0109["capital_gain"], -14000)
+        self.assertEqual(forced_0109["margin_sell_cost"], 10640.0)
+
+        # Check 1997-01-10 最終回補
+        forced_0110 = response_track_dict["1997-01-10"]["force_holded_exposure"]["9999"]
+        self.assertEqual(forced_0110["forced_holded_units"], 1)
+        self.assertEqual(forced_0110["capital_gain"], 2000)
+        self.assertEqual(forced_0110["margin_sell_cost"], 0)
+
+
+    def test_backtest_multiple_stocks(self):
+
+        mock_kline_data = {
+            "1111": {
+                "1997-01-01": [{"open": 100, "close": 95, "high": 101, "low": 94, "volume": 1000}],  
+                "1997-01-02": [{"open": 95, "close": 105, "high": 106, "low": 95, "volume": 1000}],  
+                "1997-01-03": [{"open": 110, "close": 110, "high": 110, "low": 110, "volume": 1000}],  
+                "1997-01-04": [{"open": 115, "close": 110, "high": 116, "low": 110, "volume": 1000}]
+            },
+            "2222": {
+                "1997-01-01": [{"open": 200, "close": 190, "high": 202, "low": 189, "volume": 1000}],  
+                "1997-01-02": [{"open": 190, "close": 200, "high": 201, "low": 189, "volume": 1000}],  
+                "1997-01-03": [{"open": 220, "close": 220, "high": 220, "low": 220, "volume": 1000}],  
+                "1997-01-04": [{"open": 225, "close": 210, "high": 230, "low": 210, "volume": 1000}]
+            }
+        }
+
+        mock_short_plan = {
+            "1997-01-02": {"1111": 1, "2222": 1},
+            "1997-01-03": {"1111": 1, "2222": 1},
+            "1997-01-04": {"1111": 1, "2222": 1},
+        }
+
+        mock_all_dates = ["1997-01-01", "1997-01-02", "1997-01-03", "1997-01-04"]
+
+        daily_summary, response_track_dict = backtest_strategy(
+            short_plan=mock_short_plan,
+            kline_data=mock_kline_data,
+            all_dates=mock_all_dates,
+        )
+
+        # Day 1997-01-02
+        exp_02_1111 = response_track_dict["1997-01-02"]["intended_exposure"]["1111"]
+        self.assertEqual(exp_02_1111["intended_units"], 1)
+        self.assertEqual(exp_02_1111["realized_units"], 1)
+        self.assertAlmostEqual(exp_02_1111["intended_capital_gain"], -10000)
+        self.assertTrue(exp_02_1111["forced_hold"])
+        self.assertEqual(exp_02_1111["forced_holded_units"], 1)
+        self.assertAlmostEqual(exp_02_1111["margin_sell_cost"], 6650.0)
+
+        exp_02_2222 = response_track_dict["1997-01-02"]["intended_exposure"]["2222"]
+        self.assertEqual(exp_02_2222["intended_units"], 1)
+        self.assertEqual(exp_02_2222["realized_units"], 1)
+        self.assertAlmostEqual(exp_02_2222["intended_capital_gain"], -10000)
+        self.assertFalse(exp_02_2222["forced_hold"])
+        self.assertEqual(exp_02_2222["forced_holded_units"], 0)
+        self.assertAlmostEqual(exp_02_2222["margin_sell_cost"], 0)
+
+        # Day 1997-01-03
+        force_03_1111 = response_track_dict["1997-01-03"]["force_holded_exposure"]["1111"]
+        self.assertEqual(force_03_1111["forced_holded_units"], 1)
+        self.assertEqual(force_03_1111["capital_gain"], -5000)
+        self.assertEqual(force_03_1111["margin_sell_cost"], 0)
+
+        exp_03_1111 = response_track_dict["1997-01-03"]["intended_exposure"]["1111"]
+        self.assertEqual(exp_03_1111["realized_units"], 1)
+        self.assertAlmostEqual(exp_03_1111["intended_capital_gain"], 0)
+        self.assertFalse(exp_03_1111["forced_hold"])
+
+        exp_03_2222 = response_track_dict["1997-01-03"]["intended_exposure"]["2222"]
+        self.assertEqual(exp_03_2222["realized_units"], 1)
+        self.assertAlmostEqual(exp_03_2222["intended_capital_gain"], 0)
+        self.assertTrue(exp_03_2222["forced_hold"])
+        self.assertEqual(exp_03_2222["forced_holded_units"], 1)
+        self.assertAlmostEqual(exp_03_2222["margin_sell_cost"], 15400.0)
+
+        # Day 1997-01-04
+        force_04_2222 = response_track_dict["1997-01-04"]["force_holded_exposure"]["2222"]
+        self.assertEqual(force_04_2222["forced_holded_units"], 1)
+        self.assertEqual(force_04_2222["capital_gain"], -5000)
+        self.assertEqual(force_04_2222["margin_sell_cost"], 0)
+
+        exp_04_1111 = response_track_dict["1997-01-04"]["intended_exposure"]["1111"]
+        self.assertEqual(exp_04_1111["realized_units"], 1)
+        self.assertAlmostEqual(exp_04_1111["intended_capital_gain"], 5000)
+        self.assertFalse(exp_04_1111["forced_hold"])
+
+        exp_04_2222 = response_track_dict["1997-01-04"]["intended_exposure"]["2222"]
+        self.assertEqual(exp_04_2222["realized_units"], 1)
+        self.assertAlmostEqual(exp_04_2222["intended_capital_gain"], 15000)
+        self.assertFalse(exp_04_2222["forced_hold"])
+
+        # print(json.dumps(response_track_dict, indent=4, ensure_ascii=False))
+
+
+    def test_backtest_daily(self):
+
+        mock_kline_data = {
+            "1111": {
+                "1997-01-01": [{"open": 100, "close": 101, "high": 101, "low": 100, "volume": 1000}],  
+                "1997-01-02": [{"open": 100, "close": 101, "high": 101, "low": 100, "volume": 1000}],  
+                "1997-01-03": [{"open": 100, "close": 101, "high": 101, "low": 100, "volume": 1000}],  
+                "1997-01-04": [{"open": 100, "close": 101, "high": 101, "low": 100, "volume": 1000}]
+            },
+            "2222": {
+                "1997-01-01": [{"open": 10, "close": 10, "high": 10, "low": 10, "volume": 1000}],  
+                "1997-01-02": [{"open": 10, "close": 10, "high": 10, "low": 10, "volume": 1000}],  
+                "1997-01-03": [{"open": 10, "close": 10, "high": 10, "low": 10, "volume": 1000}],  
+                "1997-01-04": [{"open": 10, "close": 10, "high": 10, "low": 10, "volume": 1000}]
+            },
+            "3333": {
+                "1997-01-01": [{"open": 1000, "close": 999, "high": 1000, "low": 999, "volume": 1000}],  
+                "1997-01-02": [{"open": 1000, "close": 999, "high": 1000, "low": 999, "volume": 1000}],  
+                "1997-01-03": [{"open": 1000, "close": 999, "high": 1000, "low": 999, "volume": 1000}],  
+                "1997-01-04": [{"open": 1000, "close": 999, "high": 1000, "low": 999, "volume": 1000}]
+            }
+        }
+
+        mock_short_plan = {
+            "1997-01-02": {"1111": 1, "2222": 2, "3333": 3},
+            "1997-01-03": {"1111": 1, "2222": 1, "3333": 1},
+            "1997-01-04": {"1111": 100, "2222": 1, "3333": 1}
+        }
+
+        mock_all_dates = ["1997-01-01", "1997-01-02", "1997-01-03", "1997-01-04"]
+
+        daily_summary, response_track_dict = backtest_strategy(
+            short_plan=mock_short_plan,
+            kline_data=mock_kline_data,
+            all_dates=mock_all_dates,
+        )
+
+        # print(json.dumps(response_track_dict, indent=4, ensure_ascii=False))
+        # print(json.dumps(daily_summary, indent=4, ensure_ascii=False))
+
+        # Assert daily summary
+        expected_summary = [
+            {
+                "date": "1997-01-02",
+                "day_return": -3.989e-06,
+                "cumulative_return": -3.989e-06
+            },
+            {
+                "date": "1997-01-03",
+                "day_return": -2.131e-06,
+                "cumulative_return": -6.12e-06
+            },
+            {
+                "date": "1997-01-04",
+                "day_return": -0.00012015999,
+                "cumulative_return": -0.00012628
+            }
+        ]
+
+        self.assertEqual(len(daily_summary), len(expected_summary))
+        for i in range(len(expected_summary)):
+            self.assertEqual(daily_summary[i]["date"], expected_summary[i]["date"])
+            self.assertAlmostEqual(
+                daily_summary[i]["day_return"],
+                expected_summary[i]["day_return"],
+                places=10
+            )
+            self.assertAlmostEqual(
+                daily_summary[i]["cumulative_return"],
+                expected_summary[i]["cumulative_return"],
+                places=10
+            )
+
+    def test_backtest_multiple_stocks(self):
+
+        mock_kline_data = {
+            "1111": {
+                "1997-01-01": [{"open": 100, "close": 100, "high": 100, "low": 100, "volume": 1000}],
+                "1997-01-02": [{"open": 100, "close": 110, "high": 110, "low": 100, "volume": 100}],  
+                "1997-01-03": [{"open": 118, "close": 120, "high": 120, "low": 118, "volume": 2000}],  
+                "1997-01-04": [{"open": 132, "close": 132, "high": 132, "low": 132, "volume": 200}],
+                "1997-01-05": [{"open": 125, "close": 120, "high": 130, "low": 120, "volume": 3000}]
+            },
+            "2222": {
+                "1997-01-01": [{"open": 200, "close": 200, "high": 200, "low": 200, "volume": 1000}],
+                "1997-01-02": [{"open": 200, "close": 220, "high": 220, "low": 200, "volume": 100}],
+                "1997-01-03": [{"open": 242, "close": 242, "high": 242, "low": 242, "volume": 100}],
+                "1997-01-04": [{"open": 235, "close": 230, "high": 240, "low": 230, "volume": 2500}],
+                "1997-01-05": [{"open": 230, "close": 220, "high": 230, "low": 220, "volume": 4000}]
+            }
+        }
+
+        mock_short_plan = {
+            "1997-01-02": {"1111": 1, "2222": 1},  
+            "1997-01-03": {"1111": 1, "2222": 2},  
+            "1997-01-04": {"1111": 2, "2222": 1},  
+            "1997-01-05": {"1111": 1, "2222": 1}
+        }
+
+        mock_all_dates = [
+            "1997-01-01", "1997-01-02", "1997-01-03",
+            "1997-01-04", "1997-01-05"
+        ]
+
+        daily_summary, response_track_dict = backtest_strategy(
+            short_plan=mock_short_plan,
+            kline_data=mock_kline_data,
+            all_dates=mock_all_dates,
+        )
+
+        # print(json.dumps(response_track_dict, indent=4, ensure_ascii=False))
+        # print(json.dumps(daily_summary, indent=4, ensure_ascii=False))
+
+        # 1997-01-02
+        exp_0202 = response_track_dict["1997-01-02"]["intended_exposure"]
+        self.assertEqual(exp_0202["1111"]["forced_hold"], True)
+        self.assertEqual(exp_0202["2222"]["forced_hold"], True)
+        self.assertEqual(exp_0202["1111"]["forced_holded_units"], 1)
+        self.assertEqual(exp_0202["2222"]["forced_holded_units"], 1)
+
+        close_price_1111 = mock_kline_data["1111"]["1997-01-02"][-1]["close"]
+        penalty_1111 = round(close_price_1111 * 1 * 1000 * PENALTY)
+        self.assertEqual(exp_0202["1111"]["margin_sell_cost"], penalty_1111)
+
+        close_price_2222 = mock_kline_data["2222"]["1997-01-02"][-1]["close"]
+        penalty_2222 = round(close_price_2222 * 1 * 1000 * PENALTY)
+        self.assertEqual(exp_0202["2222"]["margin_sell_cost"], penalty_2222)
+
+        # 1997-01-03
+        exp_0303 = response_track_dict["1997-01-03"]
+        self.assertEqual(exp_0303["force_holded_exposure"]["1111"]["capital_gain"], -8000)
+        self.assertEqual(exp_0303["force_holded_exposure"]["2222"]["capital_gain"], -22000)
+        self.assertEqual(exp_0303["intended_exposure"]["2222"]["forced_holded_units"], 3)
+        self.assertEqual(round(exp_0303["intended_exposure"]["2222"]["margin_sell_cost"], 2), 33880.00)
+
+        # 1997-01-04
+        exp_0404 = response_track_dict["1997-01-04"]
+        self.assertEqual(exp_0404["force_holded_exposure"]["2222"]["forced_holded_units"], 3)
+        self.assertEqual(exp_0404["force_holded_exposure"]["2222"]["capital_gain"], 21000)
+        self.assertEqual(exp_0404["intended_exposure"]["1111"]["forced_hold"], True)
+        self.assertEqual(exp_0404["intended_exposure"]["1111"]["forced_holded_units"], 2)
+        self.assertEqual(round(exp_0404["intended_exposure"]["1111"]["margin_sell_cost"], 2), 18480.00)
+
+        # 1997-01-05
+        exp_0505 = response_track_dict["1997-01-05"]
+        self.assertEqual(exp_0505["force_holded_exposure"]["1111"]["capital_gain"], 14000)
+        self.assertEqual(exp_0505["intended_exposure"]["1111"]["intended_capital_gain"], 5000)
+        self.assertEqual(exp_0505["intended_exposure"]["2222"]["intended_capital_gain"], 10000)
+
+if __name__ == "__main__":
+    unittest.main()
+
+
