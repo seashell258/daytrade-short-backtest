@@ -27,29 +27,33 @@ def next_trade_date_map(all_dates: list[str]) -> dict[str, Optional[str]]:
     return date_to_next
 #@Seashell production時會傳入真實資料 現在是用mock的 
 # short_plan  "1997-01-02": {"1111": 1, "2222": 2, "3333": 3},
-# kline_data 9999股票代號當key 對到第二層字典。 第二層字典是日期當key，對到(一個list，暫時看不出這list幹嘛用的)包著第三個字典，這個字典是 開盤:190 , 收盤180。 
+# kline_data 9999股票代號當key 對到第二層字典。 第二層字典是日期當key，對到(一個list，暫時看不出這list幹嘛用的)包著第三個字典提供價格資料，EX 開盤:190 , 收盤180。 
+# all_dates 要回測的日期list，[1997-01-02 , 1997-01-03]。
 def backtest_strategy(short_plan, kline_data, all_dates: list[str]):
     daily_summary = []
     cumulative_return = 0
 
-    holded_position = defaultdict(dict)
+    holded_position = defaultdict(dict) #沒有對應的key的時候會自動給value 0
     prev_date_map = prev_trade_date_map(all_dates)
     next_date_map = next_trade_date_map(all_dates)
 
-    response_track_dict = {}
+    response_track_dict = {} #字典 
 
-    for today in all_dates:
+    for today in all_dates:  #每天的持倉狀況，force_holded_exposure記錄了因為漲停無法買券去補回欠的部位( 這些部位會需要交兩倍證券稅、融券手續費、融券本身費用，後兩者此程式從嚴計算，統一為每日7% )
+        #intended_exposure 就是今天普通的開倉部位
         response_track_dict[today] = {
             "force_holded_exposure": {},
             "intended_exposure": {},
         }
         today_return = 0
-        prev_trade_date = prev_date_map.get(today, None)
+        prev_trade_date = prev_date_map.get(today, None) #回測範圍的第一天，會沒有上一個交易日 於是回傳這裡填入的default none
         next_trade_date = next_date_map.get(today, None)
 
         # region 處理強制留倉的部位
         total_capital_gain_for_forced_hold = 0
         total_margin_sell_cost_for_forced_hold = 0
+        # todo holded_position 一開始是完全沒資料的
+        # 對於holded_position 字典 today 的value( 第二個字典 )， 取出第二個字典的 key 和value存入 stock_id  forced_holded_unit。 基本上是0,0 
         for stock_id, forced_holded_unit in holded_position[today].items():
             # calculate pnl for holded positions
             capital_gain_for_forced_hold = 0
