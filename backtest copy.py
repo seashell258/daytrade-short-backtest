@@ -35,6 +35,13 @@ def backtest_strategy(short_plan, kline_data, all_dates: list[str]):
 
     holded_position = defaultdict(dict) #沒有對應的key的時候會自動給value 0
     prev_date_map = prev_trade_date_map(all_dates)
+            # 好幾對key value日期 EX {
+    #"1997-01-01": None,
+    #"1997-01-02": "1997-01-01",
+    #"1997-01-03": "1997-01-02",
+    #"1997-01-04": "1997-01-03"
+#  }
+
     next_date_map = next_trade_date_map(all_dates)
 
     response_track_dict = {} #字典 
@@ -47,6 +54,10 @@ def backtest_strategy(short_plan, kline_data, all_dates: list[str]):
         }
         today_return = 0
         prev_trade_date = prev_date_map.get(today, None) #回測範圍的第一天，會沒有上一個交易日 於是回傳這裡填入的default none
+
+        
+        ###
+        
         next_trade_date = next_date_map.get(today, None)
 
         # region 處理強制留倉的部位
@@ -58,24 +69,29 @@ def backtest_strategy(short_plan, kline_data, all_dates: list[str]):
             # calculate pnl for holded positions
             capital_gain_for_forced_hold = 0
             margin_sell_cost_for_forced_hold = 0
-            prev_minute_bars = kline_data[stock_id].get(prev_trade_date, [])
+            prev_minute_bars = kline_data[stock_id].get(prev_trade_date, []) #用某個股票代號+前一個交易日去篩出交易資料，應該是一個list，包著唯一一個元素，也就是最深層，第三層的字典。裡面是好幾對 key value，像是 open:180, close:190
             if len(prev_minute_bars) == 0:
                 continue
             today_minute_bars = kline_data[stock_id].get(today, [])
             if len(today_minute_bars) == 0:
                 continue
-            prev_open = prev_minute_bars[0]["open"]
-            prev_close = prev_minute_bars[-1]["close"]
+
+            #有上面兩行篩選後，下面的k線資料一定都不是空list 都會有交易資料
+            prev_open = prev_minute_bars[0]["open"] #前天開盤第一分鐘的資料
+            prev_close = prev_minute_bars[-1]["close"]  #前天收盤最後一分鐘的資料  
+            #但現在資料結構其實是只統計一天，沒在算分鐘的。 所以list其實只有一個元素，也就是"那一天" 只是說之後可以擴充成分鐘資料，因為實際資料，list裡面可以有更多元素。
+
             today_open = today_minute_bars[0]["open"]
             today_close = today_minute_bars[-1]["close"]
-            if prev_open <= 0 or today_open <= 0:
+            if prev_open <= 0 or today_open <= 0: #todo 不確定有任何情況會是<=0 
                 continue
 
             # 理論上最低價沒有漲停就可以回補，但這邊從嚴認定，只檢查 open or close
+            # seashell 110 / 100 - 1   = 0.1  比 threshhold的0.095大 那if就不滿足 漲停了 不能買  
             if today_open / prev_close - 1 <= LIMIT_UP_THRESHOLD:
                 print(f"{today}: 開盤沒有漲停，留倉可開盤回補")
                 capital_gain_for_forced_hold = (
-                    (prev_close - today_open) * forced_holded_unit * 1000
+                    (prev_close - today_open) * forced_holded_unit * 1000 #開盤先處理被強制留倉的 都還沒有買或考慮新的倉位
                 )
 
             else:
@@ -100,6 +116,7 @@ def backtest_strategy(short_plan, kline_data, all_dates: list[str]):
             }
             total_capital_gain_for_forced_hold += capital_gain_for_forced_hold
             total_margin_sell_cost_for_forced_hold += margin_sell_cost_for_forced_hold
+# todo 關鍵字在這 計算資本利得、計算融券費用 。 被強制留倉的部位
 
         # endregion
 
@@ -286,7 +303,7 @@ class TestBackTest(unittest.TestCase):
                 
             }
         }
-
+#Todo 第一個測試了單一股票 有漲停 回補的狀況。 
         mock_short_plan = {
             "1997-01-01": {"9999": 1}, 
             "1997-01-02": {"9999": 1},
@@ -404,7 +421,7 @@ class TestBackTest(unittest.TestCase):
                 "1997-01-04": [{"open": 225, "close": 210, "high": 230, "low": 210, "volume": 1000}]
             }
         }
-
+#todo 第一個測試了單一股票 多天 有漲停 回補。 第二個測試了兩種股票 
         mock_short_plan = {
             "1997-01-02": {"1111": 1, "2222": 1},
             "1997-01-03": {"1111": 1, "2222": 1},
@@ -495,7 +512,7 @@ class TestBackTest(unittest.TestCase):
                 "1997-01-04": [{"open": 1000, "close": 999, "high": 1000, "low": 999, "volume": 1000}]
             }
         }
-
+#todo 第三個測試了三種股票 並且重點應該是放在 測試倉位大量是否還是正常 
         mock_short_plan = {
             "1997-01-02": {"1111": 1, "2222": 2, "3333": 3},
             "1997-01-03": {"1111": 1, "2222": 1, "3333": 1},
@@ -564,7 +581,7 @@ class TestBackTest(unittest.TestCase):
                 "1997-01-05": [{"open": 230, "close": 220, "high": 230, "low": 220, "volume": 4000}]
             }
         }
-
+#todo 第四個測試不確定有甚麼特別的
         mock_short_plan = {
             "1997-01-02": {"1111": 1, "2222": 1},  
             "1997-01-03": {"1111": 1, "2222": 2},  
