@@ -844,16 +844,29 @@ class TestBackTest(unittest.TestCase):
         exp_03_1111_force = response_track_dict["1997-01-03"]["force_holded_exposure"]["1111"]
         self.assertEqual(exp_03_1111_force["forced_holded_units"], 1)  #2號平不了倉，會讓3號有1倉位。 但2號應該要是0
         self.assertEqual(exp_03_1111_force["margin_sell_cost"], 0) #2號平不了倉要付7700 不會影響到3號
-        #self.assertEqual(exp_03_1111_force["capital_gain"],5000)#*110-105*1*1000 
-        #todo  3號有倉位，capital_gain應該要算在3號( 參考keyinfo )。但程式跑出來0 
+
+       # self.assertEqual(exp_03_1111_force["capital_gain"],5000)#*110-105*1*1000 
+        #todo  上面的這行預期是5000 但程式跑出來0 
+#     預期結果應該要是 5000 的 程式流程分析: 
+# 1. 第1天沒有任何留倉 holded position 會是空的。 for迴圈裡的程式碼都不會被執行 
+# 2. 接下來跑到第2天的主動開倉環節，因為short plan 有這天的計畫，會開出倉位。 以此類推，迴圈跑完的時候會創造出每個short plan 裡對應日子的 [intended_exposure]( 2號 )。
+# 而如果某一天開出的倉位被迫融券，那holded position [明天] 會有資料 ( 3號 )
+
+# 3. 在 for 迴圈到達明天( 3號 )的時候， holded position 的 for 迴圈會第一次被執行
+# 4. holded position 的 for 迴圈會創造 [持有被迫融券倉的那天][force_holded_exposure] ( 3號 ) 
+# 的response_track_dict
+
+# 5. 3號有force_holded_exposure，就會有capital gain。 由於3號是收盤平倉，所以資本利得套用的計算公式是昨天收盤價-"今天的收盤價" *1 *1000 = 5000
+
+
         #todo 第二個測試完全沒被跑到 不知道為甚麼 
 
 #keyinfo
 # 2號平不了倉 3號會有force_holded_exposure。 2號就直接沒有任何的 force_holded_exposure 字典了。 他不會特別有一個字典 然後 forced_holded_units 填0
-        exp_02_1111_force = response_track_dict["1997-01-02"]["force_holded_exposure"]["1111"]
-        self.assertEqual(exp_02_1111_force["forced_holded_units"], 0)  #2號平不了倉，會讓3號有1倉位。 但2號應該要是0
+        exp_02_1111_force = response_track_dict["1997-01-02"]["intended_exposure"]["1111"]
+        self.assertEqual(exp_02_1111_force["forced_holded_units"], 1)   
         self.assertEqual(exp_02_1111_force["margin_sell_cost"], 7700) #2號平不了倉要付7700 不會影響到3號
-        self.assertEqual(exp_02_1111_force["capital_gain"],5000)#*110-105*1*1000
+        self.assertEqual(exp_02_1111_force["intended_capital_gain"],5000)#*100-110*1*1000 
     
     # intended 跟 force hold 都有margin_sell_cost 
     # intended 的是  round(today_close * PENALTY * realized_units * 1000)
