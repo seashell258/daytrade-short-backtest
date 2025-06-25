@@ -43,6 +43,11 @@ def backtest_strategy(short_plan, kline_data, all_dates: list[str]):
 #  }
 
     next_date_map = next_trade_date_map(all_dates)
+                # 好幾對key value日期 EX {
+    #"1997-01-02": "1997-01-03",
+    #"1997-01-03": "1997-01-04",
+    #"1997-01-04": None
+#  }  
 
     response_track_dict = {} #字典 
 
@@ -64,7 +69,8 @@ def backtest_strategy(short_plan, kline_data, all_dates: list[str]):
         total_capital_gain_for_forced_hold = 0
         total_margin_sell_cost_for_forced_hold = 0
         # todo holded_position 一開始是完全沒資料的
-        # 對於holded_position 字典 today 的value( 第二個字典 )， 取出第二個字典的 key 和value存入 stock_id  forced_holded_unit。 基本上是0,0 
+        # 對於holded_position 字典 today 的value( 第二個字典 )， 
+        # 取出第二個字典的 key 和value存入 stock_id  forced_holded_unit。 基本上是0,0 
         for stock_id, forced_holded_unit in holded_position[today].items():
             # calculate pnl for holded positions
             capital_gain_for_forced_hold = 0
@@ -94,8 +100,10 @@ def backtest_strategy(short_plan, kline_data, all_dates: list[str]):
                     (prev_close - today_open) * forced_holded_unit * 1000 #開盤先處理被強制留倉的 都還沒有買或考慮新的倉位
                 )
 
-            else:
-                print(f"{today}: 開盤漲停，留倉無法回補，利用今日與昨日收盤價計算資本利得")
+            else:#donetodo 為甚麼是跟昨日收盤價比較來計算資本利得， 不是都是用開盤價來開空倉的嗎
+                # // --> 因為無論能不能回補，每天的開盤-收盤收益都會算進 intended capital gain，所以如果留倉
+                # 還沒有被計算到的收益，只剩下收盤價到今日的收盤價的部分。  
+                print(f"{today}: 開盤漲停，留倉無法回補，利用今日與昨日收盤價計算資本利得") 
                 capital_gain_for_forced_hold = (
                     (prev_close - today_close) * forced_holded_unit * 1000
                 )
@@ -107,7 +115,8 @@ def backtest_strategy(short_plan, kline_data, all_dates: list[str]):
                     holded_position[next_trade_date][stock_id] += forced_holded_unit
                     margin_sell_cost_for_forced_hold = round(
                         today_close * PENALTY * forced_holded_unit * 1000
-                    )
+                    ) # 是用收盤價去計算 penalty 。因為是收盤漲停，不得已才進入融券賣模式的( 原本當天沖銷就不用借券 )。
+                    # 所以手續費也是用收盤價去算
 
             response_track_dict[today]["force_holded_exposure"][stock_id] = {
                 "forced_holded_units": forced_holded_unit,
@@ -191,7 +200,8 @@ def backtest_strategy(short_plan, kline_data, all_dates: list[str]):
                     if stock not in holded_position[next_trade_date]:
                         holded_position[next_trade_date][stock] = 0
                     holded_position[next_trade_date][stock] += realized_units
-                    # 無法回補，券差費用發生
+                    # 無法回補，券差費用發生   # 是用收盤價去計算券差費用 penalty 。因為是收盤漲停，不得已才進入融券賣模式的( 原本當天沖銷就不用借券 )。
+                    # 所以手續費也是用收盤價去算
                     margin_sell_cost = round(today_close * PENALTY * realized_units * 1000)
                     # 無法回補，回補手續費不發生
                     # 無法回補，當天證交稅加倍
@@ -303,7 +313,8 @@ class TestBackTest(unittest.TestCase):
                 
             }
         }
-#Todo 第一個測試了單一股票 有漲停 回補的狀況。 
+#
+#  第一個測試了單一股票 有漲停 回補的狀況。 
         mock_short_plan = {
             "1997-01-01": {"9999": 1}, 
             "1997-01-02": {"9999": 1},
@@ -421,7 +432,7 @@ class TestBackTest(unittest.TestCase):
                 "1997-01-04": [{"open": 225, "close": 210, "high": 230, "low": 210, "volume": 1000}]
             }
         }
-#todo 第一個測試了單一股票 多天 有漲停 回補。 第二個測試了兩種股票 
+# 第一個測試了單一股票 多天 有漲停 回補。 第二個測試了兩種股票 
         mock_short_plan = {
             "1997-01-02": {"1111": 1, "2222": 1},
             "1997-01-03": {"1111": 1, "2222": 1},
@@ -512,7 +523,7 @@ class TestBackTest(unittest.TestCase):
                 "1997-01-04": [{"open": 1000, "close": 999, "high": 1000, "low": 999, "volume": 1000}]
             }
         }
-#todo 第三個測試了三種股票 並且重點應該是放在 測試倉位大量是否還是正常 
+# 第三個測試了三種股票 並且重點應該是放在 測試倉位大量是否還是正常 
         mock_short_plan = {
             "1997-01-02": {"1111": 1, "2222": 2, "3333": 3},
             "1997-01-03": {"1111": 1, "2222": 1, "3333": 1},
@@ -581,7 +592,7 @@ class TestBackTest(unittest.TestCase):
                 "1997-01-05": [{"open": 230, "close": 220, "high": 230, "low": 220, "volume": 4000}]
             }
         }
-#todo 第四個測試不確定有甚麼特別的
+# 第四個測試不確定有甚麼特別的
         mock_short_plan = {
             "1997-01-02": {"1111": 1, "2222": 1},  
             "1997-01-03": {"1111": 1, "2222": 2},  
@@ -639,6 +650,38 @@ class TestBackTest(unittest.TestCase):
         self.assertEqual(exp_0505["intended_exposure"]["1111"]["intended_capital_gain"], 5000)
         self.assertEqual(exp_0505["intended_exposure"]["2222"]["intended_capital_gain"], 10000)
 
+
+    def test_backtest_only_one_day(self):
+
+        mock_kline_data = {
+            "1111": {
+                "1997-01-01": [{"open": 100, "close": 100, "high": 100, "low": 100, "volume": 1000}],
+                "1997-01-02": [{"open": 100, "close": 110, "high": 110, "low": 100, "volume": 100}],  
+                "1997-01-03": [{"open": 105, "close": 105, "high": 106, "low": 104, "volume": 2000}],  
+               
+            }#,
+            #"2222": {
+             #   "1997-01-01": [{"open": 200, "close": 200, "high": 200, "low": 200, "volume": 1000}],
+              #  "1997-01-02": [{"open": 200, "close": 210, "high": 210, "low": 200, "volume": 100}],
+               # "1997-01-03": [{"open": 210, "close": 211, "high": 211, "low": 209, "volume": 100}],
+            #}
+        }
+
+
+    # 第五個測試。日期的邊界狀況 : shortplan 只空一天( 成功當天回補 )，alldates只填那天。 
+        # 結果: 發現 alldates 至少需要包含 short 開倉的那天還有它的前一天。 不然response_track_dict的字典會是空的，然後報錯
+        # 比如 0102 預計開空倉， 那 all dates 得填入 
+        #   "1997-01-01","1997-01-02"( ok )
+        #   "1997-01-01","1997-01-02","1997-01-03" ( ok )
+        #   "1997-01-02" ( X )
+        #   "1997-01-02","1997-01-03"   ( X ) 
+        # 但是報錯並不符合預期，正確的結果應該是要跳過這個迴圈，到下一個日期，因為:
+        # 不填前一天的話， prev_date會是None 然後因為這一行 if prev_date is None 滿足，程式會執行continue 跳過這迴圈
+
+#第二個問題是
+   # 而且 all_dates 裡面沒有 next_date 的情況，程式是可以執行的。 但是 forced_holded_units 不知道是怎麼計算出來的
+   # "forced_holded_units": holded_position[next_trade_date].get(stock, 0),
+   # next_trade_date 是 None 的情況下，應該要報錯的。 但是無論 all dates 填不填 3 號，forced unit 還是能正常計算出數字
 if __name__ == "__main__":
     unittest.main()
 
