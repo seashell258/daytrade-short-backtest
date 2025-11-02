@@ -188,6 +188,7 @@ def backtest_strategy(short_plan, kline_data, all_dates: list[str]):
                 intended_capital_gain = (
                     (today_open - today_close) * realized_units * 1000
                 )
+                # 算出這些數字，但又沒有累加到transaction_fee裡面做加總
                 transaction_fee = round(today_open * FEE_RATE * realized_units * 1000)
                 transaction_tax = round(today_open * TAX_RATE * realized_units * 1000)
                 margin_sell_cost = 0
@@ -207,7 +208,7 @@ def backtest_strategy(short_plan, kline_data, all_dates: list[str]):
                     # 無法回補，當天證交稅加倍
                     transaction_tax += round(today_open * TAX_RATE * realized_units * 1000)
                 else:
-                    print(f"{today}: 收盤沒有漲停，可以回補，當天證交稅採當沖稅率、回補手續費正常發生")
+                    print(f"{today}: 收盤沒有漲停，可以回補，當天證交稅採當沖稅率、回補手續費正常發生")   
                     transaction_fee += round(today_close * FEE_RATE * realized_units * 1000)
 
             # 記錄 realized 計劃與是否留倉
@@ -236,6 +237,11 @@ def backtest_strategy(short_plan, kline_data, all_dates: list[str]):
             + total_capital_gain_for_forced_hold
             - total_margin_sell_cost_for_forced_hold
         )
+        print(stock, units, "pnl:",pnl,
+              "total_intended_capital_gain:",total_intended_capital_gain,"total_transaction_fee:",total_transaction_fee,
+              "total_transaction_tax:",total_transaction_tax,"total_capital_gain_for_forced_hold:",total_capital_gain_for_forced_hold,
+              "total_margin_sell_cost_for_forced_hold:",total_margin_sell_cost_for_forced_hold) # added debug print
+        
         # print(pnl)
         today_return += pnl / TOTAL_CAPITAL
         # cumulative_return = (1 + cumulative_return) * (1 + today_return) - 1
@@ -264,6 +270,7 @@ PROJECT_ROOT = Path(__file__).parent
 
 class TestBackTest(unittest.TestCase):
     def test_backtest(self):
+        print('1st test has been run')
 
         mock_kline_data = {
             "9999": {
@@ -379,9 +386,9 @@ class TestBackTest(unittest.TestCase):
 
         # Check 1997-01-05 回補
         forced_0105 = response_track_dict["1997-01-05"]["force_holded_exposure"]["9999"]
-        self.assertEqual(forced_0105["forced_holded_units"], 1)
-        self.assertEqual(forced_0105["capital_gain"], -5000)
-        self.assertEqual(forced_0105["margin_sell_cost"], 0)
+        self.assertEqual(forced_0105["forced_holded_units"], 1) #keyInfo #4號平不了 5號會有一倉位
+        self.assertEqual(forced_0105["capital_gain"], -5000) #錢算在5號的
+        self.assertEqual(forced_0105["margin_sell_cost"], 0) #成本算在4號的 
 
         # Check 1997-01-06 漲停再被迫留倉
         exp_0106 = response_track_dict["1997-01-06"]["intended_exposure"]["9999"]
@@ -416,7 +423,7 @@ class TestBackTest(unittest.TestCase):
 
 
     def test_backtest_multiple_stocks(self):
-
+        print('2nd test has been run')
         mock_kline_data = {
             "1111": {
                 "1997-01-01": [{"open": 100, "close": 95, "high": 101, "low": 94, "volume": 1000}],  
@@ -501,7 +508,7 @@ class TestBackTest(unittest.TestCase):
 
 
     def test_backtest_daily(self):
-
+        print('3rd test has been run')
         mock_kline_data = {
             "1111": {
                 "1997-01-01": [{"open": 100, "close": 101, "high": 101, "low": 100, "volume": 1000}],  
@@ -574,7 +581,7 @@ class TestBackTest(unittest.TestCase):
             )
 
     def test_backtest_multiple_stocks(self):
-
+        print('4th test has been run')
         mock_kline_data = {
             "1111": {
                 "1997-01-01": [{"open": 100, "close": 100, "high": 100, "low": 100, "volume": 1000}],
@@ -649,9 +656,22 @@ class TestBackTest(unittest.TestCase):
         self.assertEqual(exp_0505["intended_exposure"]["1111"]["intended_capital_gain"], 5000)
         self.assertEqual(exp_0505["intended_exposure"]["2222"]["intended_capital_gain"], 10000)
 
-
+ # 第五個測試。日期的邊界狀況 : shortplan 只空一天( 成功當天回補 )，alldates只填那天。 
+        # 發現 alldates 至少需要包含 short 開倉的那天還有它的前一天。 不然response_track_dict的字典會是空的，然後報錯
+        # 比如 0102 預計開空倉， 那 all dates 得填入 
+        #   "1997-01-01","1997-01-02"( ok )
+        #   "1997-01-01","1997-01-02","1997-01-03" ( ok )
+        #   "1997-01-02" ( X )
+        #   "1997-01-02","1997-01-03"   ( X ) 
+        # 但是預期的結果應該是要跳過這個迴圈，到下一個日期，因為:
+        # 不填前一天的話， prev_date會是None 然後因為這一行 if prev_date is None 滿足，程式會執行continue 跳過這迴圈
+   # todo 
+   # 而且 all_dates 裡面沒有 next_date 的情況，程式是可以執行的。 但是 forced_holded_units 不知道是怎麼計算出來的
+   # "forced_holded_units": holded_position[next_trade_date].get(stock, 0),
+   # next_trade_date 是 None 的情況下，應該要報錯的。 但是無論 all dates 填不填 3 號，forced unit 還是能正常計算出數字
+   
     def test_backtest_only_one_day(self):
-
+        print('5th test has been run')
         mock_kline_data = {
             "1111": {
                 "1997-01-01": [{"open": 100, "close": 100, "high": 100, "low": 100, "volume": 1000}],
@@ -667,20 +687,7 @@ class TestBackTest(unittest.TestCase):
         }
 
 
-        # 第五個測試。日期的邊界狀況 : shortplan 只空一天( 成功當天回補 )，alldates只填那天。 
-        # 發現 alldates 至少需要包含 short 開倉的那天還有它的前一天。 不然response_track_dict的字典會是空的，然後報錯
-        # 比如 0102 預計開空倉， 那 all dates 得填入 
-        #   "1997-01-01","1997-01-02"( ok )
-        #   "1997-01-01","1997-01-02","1997-01-03" ( ok )
-        #   "1997-01-02" ( X )
-        #   "1997-01-02","1997-01-03"   ( X ) 
-        # 但是預期的結果應該是要跳過這個迴圈，到下一個日期，因為:
-        # 不填前一天的話， prev_date會是None 然後因為這一行 if prev_date is None 滿足，程式會執行continue 跳過這迴圈
-   # todo 
-   # 而且 all_dates 裡面沒有 next_date 的情況，程式是可以執行的。 但是 forced_holded_units 不知道是怎麼計算出來的
-   # "forced_holded_units": holded_position[next_trade_date].get(stock, 0),
-   # next_trade_date 是 None 的情況下，應該要報錯的。 但是無論 all dates 填不填 3 號，forced unit 還是能正常計算出數字
-   
+       
         mock_short_plan = {
             "1997-01-02": {"1111": 1},  
         }
@@ -727,8 +734,9 @@ class TestBackTest(unittest.TestCase):
         # 台灣的股價 價低的標的會有兩個小數點，價高的只會有一個。
         # 這邊的價格都有包含了各種情況，看看狀況如何
         # todo 台灣冷門的股票大概交易量從幾十到數千。 這邊開個 100000 的空倉，超過了每日的 volumn 但是好像不會報錯 
-    def test_backtest_HIGH_penalty(self):
-# 漲停了 10% 八次。   最後一次只漲了 9.499% 預期會進行回補，平掉倉位。   
+    def test_backtest_high_penalty(self):
+        print('6th test has been run')
+     # 漲停了 10% 八次。   最後一次只漲了 9.499% 預期會進行回補，平掉倉位。   
         mock_kline_data = {
             "1111": {
                 "1997-01-01": [{"open": 100, "close": 110, "high": 100, "low": 100, "volume": 1000}],
@@ -745,6 +753,7 @@ class TestBackTest(unittest.TestCase):
             }
         }
 
+
         mock_short_plan = {
             "1997-01-02": {"1111": 50000},  
         }
@@ -759,7 +768,6 @@ class TestBackTest(unittest.TestCase):
             all_dates=mock_all_dates,
         )
 
-        print(response_track_dict)
 
         exp_02_1111 = response_track_dict["1997-01-02"]["intended_exposure"]["1111"]
         self.assertEqual(exp_02_1111["intended_units"], 50000) # 這體量大概是買熱門標的，買鴻海( 150股價 )的話是~30%的日成交量 
@@ -792,12 +800,118 @@ class TestBackTest(unittest.TestCase):
         self.assertEqual(exp_011_1111["forced_holded_units"], 50000) 
         # 沒漲停 計算公式不一樣 
 
-        self.assertAlmostEqual(exp_011_1111["margin_sell_cost"], 994070000, delta=1e2) # 程式跑出來結果是0
+        self.assertAlmostEqual(exp_011_1111["margin_sell_cost"], 0, delta=1e2) # 程式跑出來結果是0  
+# margin_sell_cost 有兩種情況的結果 一種是處理之前有留倉，那就開盤跟收盤都要漲停才會有cost  另一種是這支股票之前都沒有留倉 乾淨的情況，那只有在收盤漲停的情況下才會產生這個cost。 這裡的情況是之前有留倉，那這裡開盤跟收盤都沒有漲停，所以cost 是 0 
         self.assertAlmostEqual(exp_011_1111["capital_gain"], -1232000000, delta=1e2) #  (prev_close - today_open) * forced_holded_unit * 1000 
                 #259.38-284.02)*50000*1000   
 
-        
+# 第七個測試。 三支股票，測試各種留倉情況。
+# 主要測試有留倉的情況還是繼續開倉 ( 不開倉的情況測試一有覆蓋了 ) 、
+# 覆蓋範圍:留倉的時候 1111股票開盤鎖了 收盤解鎖 、 2222留倉，開盤就解鎖。  
+# 3333 留倉，且沒有解鎖，而且當天又開新的倉，所以所以兩個倉一起卡到 4號。
+# 時間軸 : 2號開倉，沒平倉，變成3號的留倉。4號有延續兩天、一天的留倉，跟當天的新倉一起在收盤的時候全部還回去( 兩天 一天 零天 的部位 ) 
+    def test_backtest_multiple_stock_forced_hold_all_scenerio(self):
+        print('7th test has been run')    
+        mock_kline_data = {
+        "1111": {
+            "1997-01-01": [{"open": 100, "close": 100, "high": 100, "low": 100, "volume": 1000}],
+            "1997-01-02": [{"open": 100, "close": 110, "high": 110, "low": 102, "volume": 100}],      
+            "1997-01-03": [{"open": 121, "close": 115, "high": 121, "low": 116, "volume": 2000}],
+            "1997-01-04": [{"open": 133.1, "close": 133.1, "high": 133.1, "low": 133.1, "volume": 910}]
+        },
+        "2222": {
+            "1997-01-01": [{"open": 200, "close": 200, "high": 202, "low": 198, "volume": 1000}],
+            "1997-01-02": [{"open": 200, "close": 220, "high": 220, "low": 215, "volume": 1990}],
+            "1997-01-03": [{"open": 215, "close": 212, "high": 215, "low": 211, "volume": 2970}],
+            "1997-01-04": [{"open": 133.1, "close": 133.1, "high": 133.1, "low": 133.1, "volume": 2000}]
+        },
+        "3333": {
+            "1997-01-01": [{"open": 100, "close": 110, "high": 100, "low": 100, "volume": 1000}],
+            "1997-01-02": [{"open": 110, "close": 121, "high": 121, "low": 108, "volume": 1070}],
+            "1997-01-03": [{"open": 133.1, "close": 133.1, "high": 133.1, "low": 129, "volume": 4000}],   # 都是跟昨天收盤比。 close 不用再多今天的 open 10%也算漲停
+            "1997-01-04": [{"open": 130, "close": 131, "high": 133.1, "low": 130, "volume": 2010}]
+        }
+    }
 
+        mock_short_plan = {
+        "1997-01-02": {"1111": 1, "2222": 1, "3333": 1},
+        "1997-01-03": {"1111": 1, "2222": 1, "3333": 1},
+        "1997-01-04": {"1111": 0, "2222": 0, "3333": 1}
+    }
+
+        mock_all_dates = ["1997-01-01", "1997-01-02", "1997-01-03", "1997-01-04"]
+
+        daily_summary, response_track_dict = backtest_strategy(
+        short_plan=mock_short_plan,
+        kline_data=mock_kline_data,
+        all_dates=mock_all_dates,
+    )
+
+        exp_03_1111_force = response_track_dict["1997-01-03"]["force_holded_exposure"]["1111"]
+        self.assertEqual(exp_03_1111_force["forced_holded_units"], 1)  #2號平不了倉，會讓3號有1倉位。 但2號應該要是0
+        self.assertEqual(exp_03_1111_force["margin_sell_cost"], 0) #2號平不了倉要付7700 不會影響到3號
+        self.assertEqual(exp_03_1111_force["capital_gain"],-5000) #*110-115*1*1000 
+        # 開盤鎖住 收盤平倉
+
+
+
+        exp_02_1111_intended = response_track_dict["1997-01-02"]["intended_exposure"]["1111"]
+        self.assertEqual(exp_02_1111_intended["forced_holded_units"], 1)   
+        self.assertEqual(exp_02_1111_intended["margin_sell_cost"], 7700) #2號平不了倉要付7700 不會影響到3號
+        self.assertEqual(exp_02_1111_intended["intended_capital_gain"],-10000)#*100-110*1*1000 
+    
+    # intended 跟 force hold 都有margin_sell_cost 
+    # intended 的是  round(today_close * PENALTY * realized_units * 1000)
+    # force 的是 today_close * PENALTY * forced_holded_unit * 1000
+        exp_03_1111_intended = response_track_dict["1997-01-03"]["intended_exposure"]["1111"]
+        self.assertEqual(exp_03_1111_intended["intended_units"], 1) 
+        self.assertEqual(exp_03_1111_intended["intended_capital_gain"], 6000) #價差6
+
+
+
+#Todo 
+        expected_summary = [
+            {
+                "date": "1997-01-02",
+                "day_return": -3.989e-06,
+        #                 pnl = (
+        #     total_intended_capital_gain
+        #     - total_transaction_fee
+        #     - total_transaction_tax
+        #     + total_capital_gain_for_forced_hold
+        #     - total_margin_sell_cost_for_forced_hold
+        # )
+        # # print(pnl)
+        # today_return += pnl / TOTAL_CAPITAL
+
+                "cumulative_return": -3.989e-06
+            },
+            {
+                "date": "1997-01-03",
+                "day_return": -2.131e-06,
+                "cumulative_return": -6.12e-06
+            },
+            {
+                "date": "1997-01-04",
+                "day_return": -0.00012015999,
+                "cumulative_return": -0.00012628
+            }
+        ]
+
+        self.assertEqual(len(daily_summary), len(expected_summary))
+        for i in range(len(expected_summary)):
+            self.assertEqual(daily_summary[i]["date"], expected_summary[i]["date"])
+            self.assertAlmostEqual(
+            daily_summary[i]["day_return"],
+            expected_summary[i]["day_return"],
+            places=10
+            )
+            self.assertAlmostEqual(
+            daily_summary[i]["cumulative_return"],
+            expected_summary[i]["cumulative_return"],
+            places=10
+            )
+ 
 
 #  留倉 開盤沒漲停收益情況             capital_gain_for_forced_hold = (
       #          (prev_close - today_open) * forced_holded_unit * 1000 #開盤先處理被強制留倉的 都還沒有買或考慮新的倉位
@@ -806,9 +920,8 @@ class TestBackTest(unittest.TestCase):
       #              (prev_close - today_close) * forced_holded_unit * 1000
 
 
-## 複雜的test case 可以用的情況: 留倉的時候 有一支股票開盤鎖了 收盤解鎖；另一隻留倉，開盤就解鎖。
+### todo  想short 的 volumn超過那天回測數據的交易量 要警告 
 
 if __name__ == "__main__":
     unittest.main()
-
 
